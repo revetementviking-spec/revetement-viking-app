@@ -101,6 +101,7 @@ export async function proxy(req: NextRequest) {
     (path === "/api/prix-web/precalcul" && req.method === "GET") || // cron Vercel pre-calc prix
     (path === "/api/rappels-quotidiens" && req.method === "GET") || // cron Vercel rappels push
     path === "/api/ping" ||                                   // réchauffement anti cold-start (public, sans données)
+    path.startsWith("/api/mcp/") ||                           // connecteur comptable Claude (lecture seule ; la route exige COMPTA_MCP_CLE)
     path.startsWith("/soumission/") ||                        // signature publique (token HMAC)
     path === "/api/soumission-publique" ||
     path.startsWith("/contrat/") ||                            // page publique de signature du contrat pipeline
