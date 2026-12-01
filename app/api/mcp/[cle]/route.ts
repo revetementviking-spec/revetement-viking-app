@@ -1,7 +1,8 @@
 // Connecteur comptable (MCP, lecture seule) pour Claude — tenue de livres dans QuickBooks.
 //
 // Claude lit les rapports de dépenses de l'app pour les jumeler aux transactions de carte
-// dans QBO. AUCUNE écriture : seulement des SELECT.
+// dans QBO. AUCUNE écriture dans l'app : seulement des SELECT (envoyer_recu pousse un
+// reçu vers QuickBooks, *.intuit.com seulement).
 //
 // Sécurité : la clé secrète est dans le CHEMIN (/api/mcp/<cle>), comparée en temps constant
 // à COMPTA_MCP_CLE. Sans cette variable, la route répond 404 (fail-closed), comme les crons
@@ -56,6 +57,24 @@ const OUTILS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true },
+  },
+  {
+    name: "envoyer_recu",
+    description:
+      "Envoie le reçu d'une dépense directement à une adresse de téléversement QuickBooks (put_url de " +
+      "attachments_begin_upload), de serveur à serveur : les octets ne passent pas par la conversation. " +
+      "N'accepte que les adresses https en *.intuit.com. Ne modifie rien dans l'app.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "integer", description: "id de la dépense" },
+        put_url: { type: "string", description: "put_url reçu de QuickBooks (https, *.intuit.com)" },
+        put_headers: { type: "object", additionalProperties: { type: "string" }, description: "En-têtes à joindre au PUT, s'il y en a" },
+      },
+      required: ["id", "put_url"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: "lister_projets",
@@ -128,6 +147,32 @@ async function appelerOutil(nom: string, args: any) {
           resource: { uri: `viking://depenses/${id}/recu`, mimeType: mime, blob: m[2] },
         }],
       };
+    }
+    case "envoyer_recu": {
+      const id = Number(args.id);
+      if (!Number.isInteger(id) || id <= 0) return erreurOutil("id invalide");
+      let cible: URL;
+      try { cible = new URL(String(args.put_url || "")); } catch { return erreurOutil("put_url invalide"); }
+      if (cible.protocol !== "https:" || !(cible.hostname === "intuit.com" || cible.hostname.endsWith(".intuit.com"))) {
+        return erreurOutil("put_url refusé : seules les adresses https en *.intuit.com sont permises");
+      }
+      const r = await c.execute({ sql: "SELECT recu_data, recu_type FROM depenses_projet WHERE id = ?", args: [id] });
+      const row: any = r.rows[0];
+      if (!row) return erreurOutil("dépense introuvable");
+      if (!row.recu_data) return erreurOutil("aucun reçu joint à cette dépense");
+      const m = String(row.recu_data).match(/^data:([^;]+);base64,(.+)$/);
+      if (!m) return erreurOutil("reçu illisible");
+      const mime = m[1] || String(row.recu_type || "application/octet-stream");
+      const octets = Buffer.from(m[2], "base64");
+      const entetes: Record<string, string> = { "content-type": mime };
+      if (args.put_headers && typeof args.put_headers === "object") {
+        for (const [k, v] of Object.entries(args.put_headers)) entetes[String(k)] = String(v);
+      }
+      const rep = await fetch(cible.toString(), { method: "PUT", headers: entetes, body: new Uint8Array(octets), redirect: "manual" });
+      if (rep.status < 200 || rep.status >= 300) {
+        return erreurOutil(`téléversement refusé par QuickBooks (HTTP ${rep.status})`);
+      }
+      return texteResultat({ ok: true, id, content_type: mime, octets: octets.length, statut_http: rep.status });
     }
     case "lister_projets": {
       const sqlArgs: any[] = [];
