@@ -1,8 +1,12 @@
-// Connecteur comptable (MCP, lecture seule) pour Claude — tenue de livres dans QuickBooks.
+// Connecteur MCP de l'app Revêtement Viking pour Claude.
 //
-// Claude lit les rapports de dépenses de l'app pour les jumeler aux transactions de carte
-// dans QBO. AUCUNE écriture dans l'app : seulement des SELECT (envoyer_recu pousse un
-// reçu vers QuickBooks, *.intuit.com seulement).
+// 1) Outils comptables (SQL en lecture seule) : dépenses, reçus, projets, catégories, pour
+//    la tenue de livres dans QuickBooks (envoyer_recu pousse un reçu vers *.intuit.com).
+// 2) Outils « app » : ils appellent les routes /api de l'app elle-même (aller-retour HTTP
+//    signé avec une vraie session), donc TOUTES les validations de l'app s'appliquent
+//    (chantier fermé, catégorie inconnue, doublons, journal d'audit…). Pas de suppression.
+//    L'utilisateur au nom duquel on agit : argument `utilisateur` (Gabriel | Francis), sinon
+//    COMPTA_MCP_UTILISATEUR, sinon Francis.
 //
 // Sécurité : la clé secrète est dans le CHEMIN (/api/mcp/<cle>), comparée en temps constant
 // à COMPTA_MCP_CLE. Sans cette variable, la route répond 404 (fail-closed), comme les crons
@@ -12,11 +16,12 @@
 // Protocole : MCP « Streamable HTTP » sans état — JSON-RPC 2.0 en POST, réponse JSON.
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { comparaisonConstante } from "@/lib/session";
+import { comparaisonConstante, creerCookie, UTILISATEURS } from "@/lib/session";
+import { publicOrigin } from "@/lib/origin";
 
 export const dynamic = "force-dynamic";
 
-const NOM_SERVEUR = "revetement-viking-compta";
+const NOM_SERVEUR = "revetement-viking";
 const VERSION_PROTOCOLE = "2025-06-18";
 
 function cleValide(cle: string): boolean {
@@ -93,6 +98,112 @@ const OUTILS = [
     annotations: { readOnlyHint: true },
   },
 ];
+
+
+// ---------------------------------------------------------------------------------------
+// Outils « app » : chaque outil = une route /api de l'app. `query` : paramètres d'URL ;
+// `corps` : corps JSON. Les arguments de l'outil sont répartis selon `mode`.
+type OutilApp = {
+  name: string; description: string; methode: "GET" | "POST" | "PATCH";
+  chemin: string; mode: "query" | "corps";
+  props?: Record<string, any>; requis?: string[]; ecriture?: boolean; fixe?: Record<string, any>;
+};
+const S = (description: string) => ({ type: "string", description });
+const N = (description: string) => ({ type: "number", description });
+const I = (description: string) => ({ type: "integer", description });
+
+const OUTILS_APP: OutilApp[] = [
+  // ---- Lecture ----
+  { name: "tableau_de_bord", description: "Tableau de bord de l'app : chantiers actifs, à facturer, relances, chiffres clés.", methode: "GET", chemin: "/api/dashboard", mode: "query" },
+  { name: "rechercher", description: "Recherche globale dans l'app (clients, projets, soumissions, factures…).", methode: "GET", chemin: "/api/recherche", mode: "query", props: { q: S("Texte à chercher") }, requis: ["q"] },
+  { name: "chercher_projets", description: "Liste des chantiers/projets (version légère). statut : ex. actif, complete, annule.", methode: "GET", chemin: "/api/projets", mode: "query", props: { statut: S("Filtre de statut (actif = en activité)"), a_facturer: S("« 1 » : seulement les projets complétés à facturer") }, fixe: { lite: "1" } },
+  { name: "obtenir_projet", description: "Fiche complète d'un projet : client, budget, heures, dépenses, extras, factures, marges.", methode: "GET", chemin: "/api/projets/{id}/full", mode: "query", props: { id: I("id du projet") }, requis: ["id"] },
+  { name: "chercher_clients", description: "Liste des clients et prospects (leads) avec leur étape de pipeline.", methode: "GET", chemin: "/api/clients", mode: "query" },
+  { name: "obtenir_client", description: "Fiche d'un client/lead.", methode: "GET", chemin: "/api/clients", mode: "query", props: { id: I("id du client") }, requis: ["id"] },
+  { name: "soumissions_du_client", description: "Soumissions d'un client.", methode: "GET", chemin: "/api/clients/{id}/soumissions", mode: "query", props: { id: I("id du client") }, requis: ["id"] },
+  { name: "stats_pipeline", description: "Statistiques du pipeline de ventes par client/étape.", methode: "GET", chemin: "/api/clients/pipeline-stats", mode: "query" },
+  { name: "chercher_soumissions", description: "Soumissions (estimations). Filtre par statut ou numéro ; stats=1 pour les statistiques.", methode: "GET", chemin: "/api/soumissions", mode: "query", props: { statut: S("Statut"), numero: S("Numéro exact (charge la soumission complète)"), stats: S("« 1 » : statistiques") } },
+  { name: "relances", description: "Relances dues (clients/soumissions à rappeler).", methode: "GET", chemin: "/api/relances", mode: "query" },
+  { name: "lister_interactions", description: "Historique des interactions (appels, courriels, visites) d'un client.", methode: "GET", chemin: "/api/interactions", mode: "query", props: { client_id: I("id du client") }, requis: ["client_id"] },
+  { name: "lister_taches", description: "Tâches (statut : a_faire, en_cours, complete ; assigne_a : nom).", methode: "GET", chemin: "/api/taches", mode: "query", props: { statut: S("Statut"), assigne_a: S("Personne assignée") } },
+  { name: "lister_taches_client", description: "Tâches rattachées à un client.", methode: "GET", chemin: "/api/client-taches", mode: "query", props: { client_id: I("id du client") }, requis: ["client_id"] },
+  { name: "chercher_heures", description: "Heures travaillées saisies (par projet, employé, période).", methode: "GET", chemin: "/api/heures", mode: "query", props: { projet_id: I("id du projet"), employe: S("Nom de l'employé"), depuis: S("AAAA-MM-JJ"), jusqu_a: S("AAAA-MM-JJ"), limit: I("Nombre max") } },
+  { name: "sommaire_heures", description: "Sommaire des heures par employé.", methode: "GET", chemin: "/api/heures-sommaire", mode: "query", props: { jours: I("Nombre de jours en arrière"), depuis: S("AAAA-MM-JJ") } },
+  { name: "lister_employes", description: "Employés (taux horaire, statut). tous=1 pour inclure les inactifs.", methode: "GET", chemin: "/api/employes", mode: "query", props: { tous: S("« 1 » : inclure les inactifs") } },
+  { name: "finances", description: "Sommaire financier : revenus, dépenses, profit, marge par projet.", methode: "GET", chemin: "/api/finances", mode: "query", props: { annee: S("Année, ex. 2026") } },
+  { name: "lister_extras", description: "Extras (travaux supplémentaires) par projet ou statut.", methode: "GET", chemin: "/api/extras", mode: "query", props: { projet_id: I("id du projet"), statut: S("Statut") } },
+  { name: "lister_factures", description: "Factures clients d'un projet (ou toutes).", methode: "GET", chemin: "/api/factures", mode: "query", props: { projet_id: I("id du projet") } },
+  { name: "notes_rapides", description: "Notes rapides d'un projet ou d'un client.", methode: "GET", chemin: "/api/notes-rapides", mode: "query", props: { projet_id: I("id du projet"), client_id: I("id du client") } },
+  { name: "lister_vehicules", description: "Véhicules de l'entreprise.", methode: "GET", chemin: "/api/vehicules", mode: "query" },
+  // ---- Écriture (jamais de suppression) ----
+  { name: "ajouter_depense", ecriture: true, description: "Ajoute une dépense dans l'app (mêmes validations que l'écran : catégorie de la liste, pas de date future, chantier ouvert).", methode: "POST", chemin: "/api/depenses", mode: "corps", props: { date: S("AAAA-MM-JJ du reçu"), montant: N("Montant TTC (négatif = crédit)"), fournisseur: S("Fournisseur"), categorie: S("Catégorie de l'app (voir lister_categories)"), projet_id: I("id du projet (vide = dépense générale)"), description: S("Description") }, requis: ["date", "montant"] },
+  { name: "modifier_depense", ecriture: true, description: "Corrige une dépense existante (seuls les champs passés changent).", methode: "PATCH", chemin: "/api/depenses", mode: "corps", props: { id: I("id de la dépense"), date: S("AAAA-MM-JJ"), montant: N("Montant TTC"), fournisseur: S("Fournisseur"), categorie: S("Catégorie"), projet_id: I("id du projet"), description: S("Description") }, requis: ["id"] },
+  { name: "creer_lead", ecriture: true, description: "Crée un lead (client au statut prospect, début du pipeline).", methode: "POST", chemin: "/api/clients", mode: "corps", props: { nom: S("Nom du client"), telephone: S("Téléphone"), courriel: S("Courriel"), adresse: S("Adresse"), source: S("Source (site web, référence…)"), notes: S("Notes") }, requis: ["nom"], fixe: { statut: "prospect", pipeline_stage: "info_1" } },
+  { name: "modifier_client", ecriture: true, description: "Met à jour un client/lead (coordonnées, statut, étape du pipeline, notes).", methode: "PATCH", chemin: "/api/clients", mode: "corps", props: { id: I("id du client"), nom: S("Nom"), telephone: S("Téléphone"), courriel: S("Courriel"), adresse: S("Adresse"), statut: S("Statut"), pipeline_stage: S("Étape du pipeline"), notes: S("Notes"), source: S("Source") }, requis: ["id"] },
+  { name: "ajouter_interaction", ecriture: true, description: "Ajoute une interaction à un client (appel, courriel, visite, relance).", methode: "POST", chemin: "/api/interactions", mode: "corps", props: { client_id: I("id du client"), type: S("Type : appel, courriel, visite, texto, rencontre…"), date: S("AAAA-MM-JJ"), sujet: S("Sujet"), note: S("Note") }, requis: ["client_id", "type", "date"] },
+  { name: "changer_statut_soumission", ecriture: true, description: "Change le statut d'une soumission (ex. envoyee, acceptee, refusee) ou enregistre les heures réelles.", methode: "PATCH", chemin: "/api/soumissions", mode: "corps", props: { numero: S("Numéro de la soumission"), statut: S("Nouveau statut"), heuresReelles: N("Heures réelles du chantier") }, requis: ["numero"] },
+  { name: "dupliquer_soumission", ecriture: true, description: "Duplique une soumission existante (nouvelle version à modifier dans l'app).", methode: "POST", chemin: "/api/soumissions/dupliquer", mode: "corps", props: { numero: S("Numéro de la soumission à dupliquer") }, requis: ["numero"] },
+  { name: "creer_projet", ecriture: true, description: "Crée un chantier/projet. Soit client_id, soit client_nom (fiche créée au besoin). Ou fromSoumission = numéro de soumission acceptée.", methode: "POST", chemin: "/api/projets", mode: "corps", props: { nom: S("Nom du projet"), client_id: I("id du client"), client_nom: S("Nom du client"), client_telephone: S("Téléphone"), client_courriel: S("Courriel"), adresse_chantier: S("Adresse du chantier"), description: S("Description"), statut: S("Statut initial"), fromSoumission: S("Numéro de soumission à convertir") } },
+  { name: "modifier_projet", ecriture: true, description: "Met à jour un projet (nom, adresse, statut, description, date de fin).", methode: "PATCH", chemin: "/api/projets", mode: "corps", props: { id: I("id du projet"), nom: S("Nom"), adresse_chantier: S("Adresse"), statut: S("Statut"), description: S("Description"), date_fin_reelle: S("AAAA-MM-JJ") }, requis: ["id"] },
+  { name: "creer_tache", ecriture: true, description: "Crée une tâche (rattachée ou non à un client/projet).", methode: "POST", chemin: "/api/taches", mode: "corps", props: { titre: S("Titre"), description: S("Description"), client_id: I("id du client"), projet_id: I("id du projet"), date_due: S("AAAA-MM-JJ"), priorite: I("1 (haute) à 5"), assigne_a: S("Personne assignée"), recurrence: S("Récurrence") }, requis: ["titre"] },
+  { name: "modifier_tache", ecriture: true, description: "Met à jour une tâche (statut complete pour la terminer).", methode: "PATCH", chemin: "/api/taches", mode: "corps", props: { id: I("id de la tâche"), titre: S("Titre"), description: S("Description"), date_due: S("AAAA-MM-JJ"), priorite: I("Priorité"), statut: S("a_faire, en_cours, complete"), assigne_a: S("Personne assignée"), date_completion: S("AAAA-MM-JJ") }, requis: ["id"] },
+  { name: "creer_tache_client", ecriture: true, description: "Ajoute une tâche à la fiche d'un client.", methode: "POST", chemin: "/api/client-taches", mode: "corps", props: { client_id: I("id du client"), titre: S("Titre"), assignee: S("Personne assignée"), date_echeance: S("AAAA-MM-JJ") }, requis: ["client_id", "titre"] },
+  { name: "ajouter_heures", ecriture: true, description: "Saisit des heures travaillées sur un projet (mêmes contrôles que l'écran Heures).", methode: "POST", chemin: "/api/heures", mode: "corps", props: { date: S("AAAA-MM-JJ"), employe: S("Nom de l'employé"), heures: N("Nombre d'heures"), projet_id: I("id du projet"), description: S("Description") }, requis: ["date", "employe", "heures", "projet_id"] },
+  { name: "modifier_heures", ecriture: true, description: "Corrige une entrée d'heures.", methode: "PATCH", chemin: "/api/heures", mode: "corps", props: { id: I("id de l'entrée"), date: S("AAAA-MM-JJ"), employe: S("Employé"), heures: N("Heures"), projet_id: I("id du projet"), description: S("Description") }, requis: ["id"] },
+  { name: "ajouter_note", ecriture: true, description: "Ajoute une note rapide à un projet ou un client.", methode: "POST", chemin: "/api/notes-rapides", mode: "corps", props: { texte: S("Texte de la note"), projet_id: I("id du projet"), client_id: I("id du client") }, requis: ["texte"] },
+];
+
+function schemaApp(o: OutilApp) {
+  const properties: Record<string, any> = { ...(o.props || {}) };
+  if (o.ecriture) properties.utilisateur = { type: "string", enum: [...UTILISATEURS], description: "Au nom de qui (défaut : COMPTA_MCP_UTILISATEUR ou Francis)" };
+  return {
+    name: o.name,
+    description: o.description + (o.ecriture ? " ÉCRIT dans l'app : demande l'accord de l'utilisateur avant." : ""),
+    inputSchema: { type: "object", properties, ...(o.requis?.length ? { required: o.requis } : {}), additionalProperties: false },
+    annotations: o.ecriture ? { readOnlyHint: false, destructiveHint: false } : { readOnlyHint: true },
+  };
+}
+
+const LIMITE_REPONSE = 80000;
+
+async function appelerOutilApp(o: OutilApp, args: any, origine: string) {
+  args = { ...(args || {}) };
+  for (const r of o.requis || []) {
+    if (args[r] === undefined || args[r] === null || args[r] === "") return erreurOutil(`argument requis : ${r}`);
+  }
+  const voulu = String(args.utilisateur || process.env.COMPTA_MCP_UTILISATEUR || "Francis");
+  delete args.utilisateur;
+  if (!(UTILISATEURS as readonly string[]).includes(voulu)) return erreurOutil(`utilisateur inconnu : ${voulu}`);
+  const cookie = await creerCookie(voulu);
+  if (!cookie) return erreurOutil(`impossible d'ouvrir une session pour ${voulu} (mot de passe non configuré)`);
+  let chemin = o.chemin;
+  if (chemin.includes("{id}")) {
+    const id = Number(args.id);
+    if (!Number.isInteger(id) || id <= 0) return erreurOutil("id invalide");
+    chemin = chemin.replace("{id}", String(id));
+    delete args.id;
+  }
+  const url = new URL(chemin, origine);
+  let corps: string | undefined;
+  if (o.mode === "query") {
+    for (const [k, v] of Object.entries({ ...(o.fixe || {}), ...args })) {
+      if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+    }
+  } else {
+    corps = JSON.stringify({ ...args, ...(o.fixe || {}) });
+  }
+  const rep = await fetch(url, {
+    method: o.methode,
+    headers: { cookie: `xpress_auth=${cookie}`, "content-type": "application/json", accept: "application/json" },
+    body: corps,
+    cache: "no-store",
+    redirect: "manual",
+  });
+  let texte = await rep.text();
+  if (texte.length > LIMITE_REPONSE) texte = texte.slice(0, LIMITE_REPONSE) + `\n…[tronqué : ${texte.length} caractères au total — filtre davantage]`;
+  if (!rep.ok) return erreurOutil(`L'app a répondu HTTP ${rep.status} : ${texte.slice(0, 2000)}`);
+  return { content: [{ type: "text", text: texte }] };
+}
 
 function texteResultat(donnees: unknown) {
   return { content: [{ type: "text", text: JSON.stringify(donnees) }] };
@@ -202,7 +313,7 @@ function rpcErreur(id: any, code: number, message: string) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
-async function traiter(msg: any): Promise<any | null> {
+async function traiter(msg: any, origine: string): Promise<any | null> {
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return rpcErreur(msg?.id, -32600, "requête JSON-RPC invalide");
   }
@@ -212,17 +323,21 @@ async function traiter(msg: any): Promise<any | null> {
       return rpcResultat(msg.id, {
         protocolVersion: msg.params?.protocolVersion || VERSION_PROTOCOLE,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: NOM_SERVEUR, version: "1.0.0" },
+        serverInfo: { name: NOM_SERVEUR, version: "2.0.0" },
         instructions:
-          "Lecture seule des rapports de dépenses de Revêtement Viking, pour la tenue de livres dans QuickBooks.",
+          "App Revêtement Viking : projets, clients et leads, soumissions, tâches, heures, dépenses et finances. Les outils qui écrivent dans l'app demandent l'accord de l'utilisateur avant. Aucune suppression possible.",
       });
     case "ping":
       return rpcResultat(msg.id, {});
     case "tools/list":
-      return rpcResultat(msg.id, { tools: OUTILS });
+      return rpcResultat(msg.id, { tools: [...OUTILS, ...OUTILS_APP.map(schemaApp)] });
     case "tools/call": {
       try {
-        const res = await appelerOutil(String(msg.params?.name || ""), msg.params?.arguments);
+        const nom = String(msg.params?.name || "");
+        const outilApp = OUTILS_APP.find((o) => o.name === nom);
+        const res = outilApp
+          ? await appelerOutilApp(outilApp, msg.params?.arguments, origine)
+          : await appelerOutil(nom, msg.params?.arguments);
         if (!res) return rpcErreur(msg.id, -32602, `outil inconnu : ${msg.params?.name}`);
         return rpcResultat(msg.id, res);
       } catch (e: any) {
@@ -243,12 +358,13 @@ export async function POST(req: NextRequest, ctx: Ctx) {
   if (!cleValide(cle)) return new NextResponse("Not found", { status: 404 });
   let corps: any;
   try { corps = await req.json(); } catch { return NextResponse.json(rpcErreur(null, -32700, "JSON invalide"), { status: 400 }); }
+  const origine = publicOrigin(req);
   if (Array.isArray(corps)) {
-    const reponses = (await Promise.all(corps.map(traiter))).filter((r) => r !== null);
+    const reponses = (await Promise.all(corps.map((m: any) => traiter(m, origine)))).filter((r) => r !== null);
     if (!reponses.length) return new NextResponse(null, { status: 202 });
     return NextResponse.json(reponses);
   }
-  const rep = await traiter(corps);
+  const rep = await traiter(corps, origine);
   if (rep === null) return new NextResponse(null, { status: 202 });
   return NextResponse.json(rep);
 }
